@@ -4,6 +4,7 @@ import matplotlib.pyplot as plt
 from matplotlib.widgets import Slider, RangeSlider, Button
 
 from event_detection import detect_events, mask_to_segments
+from export_utils import make_run_dir, export_row_xlsx, save_params_snapshot, print_export_done
 
 
 # =========================
@@ -12,6 +13,11 @@ from event_detection import detect_events, mask_to_segments
 XLSX_PATH = "data/abstract.xlsx"
 SHEET_NAME = 0
 DROP_NON_NUMERIC = True
+
+# --- Export ---
+OUTPUT_ROOT = "output"
+ALGO_NAME = "viewer_with_events"  # folder name: <timestamp>_<algo>
+EXPORT_PREFIX = "curve"           # curve_1_data.xlsx, curve_2_data.xlsx, ...
 
 INIT_ROW = 0
 INIT_WINDOW = 300  # None 表示全显示
@@ -167,6 +173,25 @@ def main():
     )
     seg0 = mask_to_segments(res0.mask)
 
+    # Keep latest computed result for exporting without recomputing (best-effort).
+    last_state = {
+        "row_idx": row_idx0,
+        "raw": y_raw0,
+        "mask": res0.mask,
+        "segments": seg0,
+        "params": {
+            "sigma_visual": sigma0,
+            "baseline_win": baseline_win0,
+            "envelope_win": env_win0,
+            "threshold_win": thr_win0,
+            "k_hi": k_hi0,
+            "k_lo": k_lo0,
+            "min_len": min_len0,
+            "gap_len": gap_len0,
+            "ignore_prefix": ignore_prefix0,
+        },
+    }
+
     # ============ Figure layout ============
     plt.rcParams["figure.figsize"] = (12, 11)
     fig, (ax_raw, ax_smooth, ax_evt) = plt.subplots(nrows=3, ncols=1, sharex=True)
@@ -304,8 +329,15 @@ def main():
     ax_ign = plt.axes([0.12, 0.06, 0.76, 0.02])
     s_ign = Slider(ax=ax_ign, label="ignore_prefix", valmin=0, valmax=min(T - 1, 1000), valinit=ignore_prefix0, valstep=1)
 
-    ax_btn = plt.axes([0.90, 0.05, 0.08, 0.07])
-    btn = Button(ax_btn, "Reset")
+    # Buttons
+    ax_btn_reset = plt.axes([0.92, 0.05, 0.05, 0.04])
+    btn_reset = Button(ax_btn_reset, "Reset")
+
+    ax_btn_export_cur = plt.axes([0.92, 0.14, 0.05, 0.04])
+    btn_export_cur = Button(ax_btn_export_cur, "Export\ncurrent")
+
+    ax_btn_export_all = plt.axes([0.92, 0.23, 0.05, 0.04])
+    btn_export_all = Button(ax_btn_export_all, "Export\nall")
 
     # 防止 slider 内部 set_val 触发递归 update
     in_update = {"flag": False}
@@ -313,6 +345,7 @@ def main():
     def update_plot(_=None):
         nonlocal band_raw, band_smooth, band_evt
         nonlocal no_text_raw, no_text_smooth, no_text_evt
+        nonlocal last_state
         if in_update["flag"]:
             return
         in_update["flag"] = True
@@ -348,6 +381,25 @@ def main():
                 ignore_prefix=ignore_prefix,
             )
             segments = mask_to_segments(res.mask)
+
+            # Update last_state (for exporting)
+            last_state = {
+                "row_idx": ridx,
+                "raw": y_raw,
+                "mask": res.mask,
+                "segments": segments,
+                "params": {
+                    "sigma_visual": sigma,
+                    "baseline_win": baseline_win,
+                    "envelope_win": env_win,
+                    "threshold_win": thr_win,
+                    "k_hi": k_hi,
+                    "k_lo": k_lo,
+                    "min_len": min_len,
+                    "gap_len": gap_len,
+                    "ignore_prefix": ignore_prefix,
+                },
+            }
 
             # Update lines
             line_raw.set_ydata(y_raw)
@@ -433,7 +485,111 @@ def main():
     s_gap.on_changed(update_plot)
     s_ign.on_changed(update_plot)
 
-    btn.on_clicked(on_reset)
+    def _collect_params_snapshot(*, row_idx: int) -> dict:
+        xmin, xmax = s_rng.val
+        return {
+            "row_idx": int(row_idx),
+            "x_window": [int(xmin), int(xmax)],
+            "sigma_visual": float(s_sig.val),
+            "baseline_win": int(s_bwin.val),
+            "envelope_win": int(s_ewin.val),
+            "threshold_win": int(s_twin.val),
+            "k_hi": float(s_khi.val),
+            "k_lo": float(s_klo.val),
+            "min_len": int(s_minlen.val),
+            "gap_len": int(s_gap.val),
+            "ignore_prefix": int(s_ign.val),
+        }
+
+    def _run_detect(y_raw: np.ndarray) -> np.ndarray:
+        """Run detection with current slider params and return mask (0/1)."""
+        baseline_win = int(s_bwin.val)
+        env_win = int(s_ewin.val)
+        thr_win = int(s_twin.val)
+        k_hi = float(s_khi.val)
+        k_lo = float(s_klo.val)
+        min_len = int(s_minlen.val)
+        gap_len = int(s_gap.val)
+        ignore_prefix = int(s_ign.val)
+
+        # enforce k_lo <= k_hi
+        if k_lo > k_hi:
+            k_lo = k_hi
+
+        res = detect_events(
+            y_raw,
+            baseline_win=baseline_win,
+            envelope_win=env_win,
+            threshold_win=thr_win,
+            k_hi=k_hi,
+            k_lo=k_lo,
+            min_len=min_len,
+            gap_len=gap_len,
+            ignore_prefix=ignore_prefix,
+        )
+        return res.mask
+
+    def on_export_current(_event):
+        # Best-effort use cached state; recompute mask to ensure it matches current sliders.
+        ridx = int(s_row.val)
+        y_raw = data[ridx]
+        mask = _run_detect(y_raw)
+
+        run_dir = make_run_dir(OUTPUT_ROOT, ALGO_NAME)
+        params = _collect_params_snapshot(row_idx=ridx)
+        dataset_info = {
+            "xlsx_path": XLSX_PATH,
+            "sheet_name": SHEET_NAME,
+            "drop_non_numeric": DROP_NON_NUMERIC,
+            "n_rows": int(n_rows),
+            "T": int(T),
+        }
+        extra_meta = {
+            "export_mode": "current",
+            "coverage": float(event_ratio(mask)),
+        }
+
+        save_params_snapshot(
+            run_dir,
+            algo_name=ALGO_NAME,
+            params=params,
+            dataset_info=dataset_info,
+            extra_meta=extra_meta,
+        )
+        export_row_xlsx(run_dir, row_idx=ridx, raw=y_raw, label=mask, prefix=EXPORT_PREFIX, one_based=True)
+        print_export_done(run_dir, n_files=1)
+
+    def on_export_all(_event):
+        # Export ALL rows using the CURRENT slider params.
+        run_dir = make_run_dir(OUTPUT_ROOT, ALGO_NAME)
+        params = _collect_params_snapshot(row_idx=int(s_row.val))
+        dataset_info = {
+            "xlsx_path": XLSX_PATH,
+            "sheet_name": SHEET_NAME,
+            "drop_non_numeric": DROP_NON_NUMERIC,
+            "n_rows": int(n_rows),
+            "T": int(T),
+        }
+        save_params_snapshot(
+            run_dir,
+            algo_name=ALGO_NAME,
+            params=params,
+            dataset_info=dataset_info,
+            extra_meta={"export_mode": "all"},
+        )
+
+        n_exported = 0
+        for ridx in range(n_rows):
+            y_raw = data[ridx]
+            mask = _run_detect(y_raw)
+            export_row_xlsx(run_dir, row_idx=ridx, raw=y_raw, label=mask, prefix=EXPORT_PREFIX, one_based=True)
+            n_exported += 1
+
+        print_export_done(run_dir, n_files=n_exported)
+
+    btn_reset.on_clicked(on_reset)
+    btn_export_cur.on_clicked(on_export_current)
+    btn_export_all.on_clicked(on_export_all)
 
     plt.show()
 

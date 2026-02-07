@@ -1,0 +1,33 @@
+{
+  "timestamp": "20260207_170534",
+  "algo_name": "viewer_energy_envelope",
+  "params": {
+    "row": 26,
+    "x_window": [
+      0,
+      4095
+    ],
+    "sigma": 2.0,
+    "baseline_win": 19,
+    "env_win": 1,
+    "thr_k": 0.7000000000000001,
+    "min_len": 10,
+    "gap_len": 8,
+    "ignore_prefix": 100
+  },
+  "dataset_info": {
+    "xlsx_path": "data/abstract.xlsx",
+    "sheet_name": 0,
+    "drop_non_numeric": true,
+    "n_rows": 31,
+    "T": 4096
+  },
+  "env": {
+    "python": "3.11.0 | packaged by Anaconda, Inc. | (main, Mar  1 2023, 18:18:21) [MSC v.1916 64 bit (AMD64)]",
+    "platform": "Windows-10-10.0.26100-SP0"
+  },
+  "extra_meta": {
+    "mode": "all",
+    "selected_row_at_export": 26
+  }
+}

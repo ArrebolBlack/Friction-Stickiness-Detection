@@ -3,6 +3,10 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.widgets import Slider, RangeSlider, Button
 
+# >>> ADD: export utils
+from export_utils import make_run_dir, export_row_xlsx, save_params_snapshot, print_export_done
+
+
 # =========================
 # Config: 修改这里
 # =========================
@@ -27,15 +31,15 @@ GAP_LEN_INIT = 8          # 补小空洞长度（0-gap）
 THR_GRID_N = 400          # 阈值曲线采样点数
 INIT_KEEP_RATIO = 0.05    # 初始阈值：保留 top keep_ratio 点（post-ignore 区域）
 
-# Auto-threshold: 在 coverage(t) 上找“最平的长平台”
-AUTO_SLOPE_Q = 0.15       # 斜率阈值用分位数（越小越严格）
-AUTO_MIN_PLATEAU = 15     # 平台段最短长度（grid 点数）
+AUTO_SLOPE_Q = 0.15
+AUTO_MIN_PLATEAU = 15
 # =========================
 
+# >>> ADD: export config
+OUTPUT_ROOT = "output"
+ALGO_NAME = "viewer_threshold_curve"
 
-# -------------------------
-# Utils
-# -------------------------
+
 def load_xlsx_as_row_timeseries(path: str, sheet_name=0, drop_non_numeric=True):
     df = pd.read_excel(path, sheet_name=sheet_name, engine="openpyxl")
     if drop_non_numeric:
@@ -61,7 +65,6 @@ def gaussian_kernel1d(sigma: float, radius=None) -> np.ndarray:
 
 
 def gaussian_smooth_nan(y: np.ndarray, sigma: float) -> np.ndarray:
-    """Gaussian smoothing ignoring NaNs via weighted normalization."""
     y = np.asarray(y, dtype=float)
     if sigma is None or sigma <= 0:
         return y.copy()
@@ -76,7 +79,6 @@ def gaussian_smooth_nan(y: np.ndarray, sigma: float) -> np.ndarray:
 
 
 def interp_nan_1d(y: np.ndarray) -> np.ndarray:
-    """Fill NaNs by linear interpolation (edge filled by nearest)."""
     y = np.asarray(y, dtype=float)
     n = y.size
     idx = np.arange(n)
@@ -91,7 +93,6 @@ def interp_nan_1d(y: np.ndarray) -> np.ndarray:
 
 
 def fill_small_gaps(mask: np.ndarray, gap_len: int) -> np.ndarray:
-    """Fill 0-gaps inside 1-runs if gap length <= gap_len."""
     if gap_len <= 0:
         return mask
     m = mask.astype(np.uint8, copy=True)
@@ -111,7 +112,6 @@ def fill_small_gaps(mask: np.ndarray, gap_len: int) -> np.ndarray:
 
 
 def remove_short_runs(mask: np.ndarray, min_len: int) -> np.ndarray:
-    """Remove 1-runs shorter than min_len."""
     if min_len <= 1:
         return mask
     m = mask.astype(np.uint8, copy=True)
@@ -131,7 +131,6 @@ def remove_short_runs(mask: np.ndarray, min_len: int) -> np.ndarray:
 
 
 def mask_to_segments(mask: np.ndarray) -> np.ndarray:
-    """Convert boolean mask to [start, end) segments."""
     m = np.asarray(mask, dtype=bool).ravel()
     if m.size == 0:
         return np.zeros((0, 2), dtype=int)
@@ -150,7 +149,6 @@ def event_ratio(mask: np.ndarray) -> float:
 
 
 def draw_event_band(ax, x, mask, *, alpha=0.35):
-    """Bottom-fixed band indicating event(mask==1)."""
     return ax.fill_between(
         x, 0.0, 1.0,
         where=mask,
@@ -162,7 +160,6 @@ def draw_event_band(ax, x, mask, *, alpha=0.35):
 
 
 def draw_ignore_region(ax, ignore_prefix: int, *, alpha=0.12):
-    """Shade ignored prefix region [0, ignore_prefix)."""
     if ignore_prefix <= 0:
         return None
     return ax.axvspan(0, ignore_prefix, alpha=alpha, linewidth=0)
@@ -187,11 +184,6 @@ def set_no_event_text(ax, old_text, mask):
     return old_text
 
 
-# -------------------------
-# New core: curve & detect directly on y_sm
-# curve: coverage(t)=P(y_post > t)
-# detect: mask = y_sm > t
-# -------------------------
 def curve_and_detect_on_ysm(
     y_sm: np.ndarray,
     *,
@@ -201,16 +193,6 @@ def curve_and_detect_on_ysm(
     gap_len: int,
     grid_n: int,
 ):
-    """
-    Returns:
-      y_f: filled y_sm
-      thr_grid: thresholds grid (lo..hi)
-      coverage: % above threshold (post-ignore only)
-      mask: event mask on time axis (y_f > thr_used)
-      segments
-      thr_used
-      lo, hi
-    """
     y_sm = np.asarray(y_sm, dtype=float)
     T = y_sm.size
     ignore_prefix = int(np.clip(ignore_prefix, 0, max(0, T - 1)))
@@ -240,7 +222,6 @@ def curve_and_detect_on_ysm(
 
     thr_grid = np.linspace(lo, hi, grid_n)
 
-    # coverage(t) = fraction of post points > t
     post_sorted = np.sort(post)
     n = post_sorted.size
     idxs = np.searchsorted(post_sorted, thr_grid, side="right")
@@ -261,7 +242,6 @@ def curve_and_detect_on_ysm(
 
 
 def suggest_thr_from_keep_ratio_on_ysm(y_f: np.ndarray, ignore_prefix: int, keep_ratio: float):
-    """Choose thr so that about keep_ratio of post-ignore points are above thr."""
     y_f = np.asarray(y_f, dtype=float)
     T = y_f.size
     ignore_prefix = int(np.clip(ignore_prefix, 0, max(0, T - 1)))
@@ -270,7 +250,6 @@ def suggest_thr_from_keep_ratio_on_ysm(y_f: np.ndarray, ignore_prefix: int, keep
     if post.size == 0:
         return 0.0
     keep_ratio = float(np.clip(keep_ratio, 1e-6, 0.999999))
-    # keep_ratio above thr => thr at (1-keep_ratio) quantile
     return float(np.quantile(post, 1.0 - keep_ratio))
 
 
@@ -313,9 +292,34 @@ def auto_pick_threshold(thr_grid: np.ndarray, coverage: np.ndarray):
     return float(tg[k])
 
 
-# -------------------------
-# Main viewer (4 subplots)
-# -------------------------
+# >>> ADD: fast detector for export (avoid computing full curve per row)
+def detect_mask_on_ysm_fast(y_sm: np.ndarray, *, ignore_prefix: int, thr: float, min_len: int, gap_len: int):
+    y_f = interp_nan_1d(y_sm)
+    T = y_f.size
+    ignore_prefix = int(np.clip(ignore_prefix, 0, max(0, T - 1)))
+
+    post = y_f[ignore_prefix:]
+    post = post[np.isfinite(post)]
+    if post.size > 0:
+        lo = float(np.quantile(post, 0.001))
+        hi = float(np.quantile(post, 0.999))
+        lo = min(lo, float(np.min(post)))
+        hi = max(hi, float(np.max(post)))
+        if hi - lo < 1e-12:
+            hi = lo + 1e-9
+        thr_used = float(np.clip(thr, lo, hi))
+    else:
+        lo, hi = 0.0, 1.0
+        thr_used = float(thr)
+
+    mask = (y_f > thr_used)
+    if ignore_prefix > 0:
+        mask[:ignore_prefix] = False
+    mask = fill_small_gaps(mask, gap_len=int(max(0, gap_len)))
+    mask = remove_short_runs(mask, min_len=int(max(1, min_len)))
+    return y_f, mask, thr_used, lo, hi
+
+
 def main():
     data, _ = load_xlsx_as_row_timeseries(
         XLSX_PATH, sheet_name=SHEET_NAME, drop_non_numeric=DROP_NON_NUMERIC
@@ -352,41 +356,36 @@ def main():
     )
     thr_auto0 = auto_pick_threshold(thr_grid0, cov0)
 
-    # ===== Figure: enlarge spacing to avoid overlap =====
     plt.rcParams["figure.figsize"] = (12, 14)
     fig = plt.figure()
     gs = fig.add_gridspec(4, 1, height_ratios=[1, 1, 1, 1], hspace=0.42)
     ax_raw = fig.add_subplot(gs[0, 0])
     ax_smooth = fig.add_subplot(gs[1, 0], sharex=ax_raw)
-    ax_curve = fig.add_subplot(gs[2, 0])  # threshold axis
+    ax_curve = fig.add_subplot(gs[2, 0])
     ax_det = fig.add_subplot(gs[3, 0], sharex=ax_raw)
 
     plt.subplots_adjust(bottom=0.46)
 
-    # Raw
     (line_raw,) = ax_raw.plot(x, y_raw0, lw=1.0)
     ax_raw.set_title(f"Raw | Row {row_idx0}/{n_rows-1} (T={T})")
     ax_raw.set_ylabel("value")
     ax_raw.set_xlim(xmin0, xmax0)
     ax_raw.grid(True, alpha=0.18)
 
-    # Smoothed
     (line_smooth,) = ax_smooth.plot(x, y_sm0, lw=1.0)
     ax_smooth.set_title(f"Gaussian smoothed (used for detection) | sigma={sigma0:.2f}")
     ax_smooth.set_ylabel("value")
     ax_smooth.grid(True, alpha=0.18)
 
-    # Curve
     (line_curve,) = ax_curve.plot(thr_grid0, cov0, lw=1.6)
     ax_curve.set_title("Threshold curve on y_sm (post-ignore): coverage(%) vs threshold t (keep y_sm > t)")
     ax_curve.set_xlabel("threshold t (in y_sm units)")
     ax_curve.set_ylabel("coverage (%)")
     ax_curve.grid(True, alpha=0.22)
 
-    vline_thr = ax_curve.axvline(thr0, linestyle="--", linewidth=1.2)   # manual
-    vline_auto = ax_curve.axvline(thr_auto0, linestyle="-.", linewidth=1.4)  # auto
+    vline_thr = ax_curve.axvline(thr0, linestyle="--", linewidth=1.2)
+    vline_auto = ax_curve.axvline(thr_auto0, linestyle="-.", linewidth=1.4)
 
-    # Detection plot: y_sm directly with horizontal threshold
     (line_det,) = ax_det.plot(x, y_f0, lw=1.0, label="y_sm (Gaussian output)")
     (line_thr_h,) = ax_det.plot(x, np.full(T, thr0), lw=1.0, label="threshold t (manual)")
     ax_det.set_title(
@@ -398,7 +397,6 @@ def main():
     ax_det.grid(True, alpha=0.22)
     ax_det.legend(loc="upper right")
 
-    # Bands
     band_raw = draw_event_band(ax_raw, x, mask0, alpha=0.35)
     band_smooth = draw_event_band(ax_smooth, x, mask0, alpha=0.35)
     band_det = draw_event_band(ax_det, x, mask0, alpha=0.28)
@@ -407,12 +405,10 @@ def main():
     no_text_smooth = set_no_event_text(ax_smooth, None, mask0)
     no_text_det = set_no_event_text(ax_det, None, mask0)
 
-    # Ignore shading
     ign_patch_raw = draw_ignore_region(ax_raw, ignore_prefix0, alpha=0.12)
     ign_patch_smooth = draw_ignore_region(ax_smooth, ignore_prefix0, alpha=0.12)
     ign_patch_det = draw_ignore_region(ax_det, ignore_prefix0, alpha=0.10)
 
-    # Grey spans
     shade_raw, shade_smooth, shade_det = [], [], []
 
     def clear_shades():
@@ -433,7 +429,6 @@ def main():
 
     add_shades(seg0)
 
-    # autoscale y
     def autoset_ylim_pair(ax1, ax2, y1, y2):
         v1 = y1[np.isfinite(y1)]
         v2 = y2[np.isfinite(y2)]
@@ -484,14 +479,38 @@ def main():
     ax_gap = plt.axes([0.12, 0.19, 0.76, 0.02])
     s_gap = Slider(ax=ax_gap, label="gap_len", valmin=0, valmax=min(T, 1000), valinit=gap_len0, valstep=1)
 
-    ax_btn_reset = plt.axes([0.90, 0.05, 0.08, 0.07])
+    # Buttons (right column): keep your required 3 buttons + keep Auto thr
+    ax_btn_reset = plt.axes([0.92, 0.05, 0.05, 0.04])
     btn_reset = Button(ax_btn_reset, "Reset")
 
-    ax_btn_auto = plt.axes([0.90, 0.14, 0.08, 0.07])
+    ax_btn_export_cur = plt.axes([0.92, 0.14, 0.05, 0.04])
+    btn_export_cur = Button(ax_btn_export_cur, "Export\ncurrent")
+
+    ax_btn_export_all = plt.axes([0.92, 0.23, 0.05, 0.04])
+    btn_export_all = Button(ax_btn_export_all, "Export\nall")
+
+    ax_btn_auto = plt.axes([0.92, 0.32, 0.05, 0.04])
     btn_auto = Button(ax_btn_auto, "Auto\nthr")
 
     in_update = {"flag": False}
     auto_thr_state = {"val": float(thr_auto0)}
+
+    def _collect_params() -> dict:
+        xmin, xmax = s_rng.val
+        return {
+            "row": int(s_row.val),
+            "x_window": [int(xmin), int(xmax)],
+            "sigma": float(s_sig.val),
+            "ignore_prefix": int(s_ign.val),
+            "thr": float(s_thr.val),
+            "min_len": int(s_minlen.val),
+            "gap_len": int(s_gap.val),
+            "thr_grid_n": int(THR_GRID_N),
+            "thr_clip_policy": "clip_to_row_[q0.001,q0.999]_range",
+            "init_keep_ratio": float(INIT_KEEP_RATIO),
+            "auto_slope_q": float(AUTO_SLOPE_Q),
+            "auto_min_plateau": int(AUTO_MIN_PLATEAU),
+        }
 
     def update_thr_slider_range(new_lo, new_hi, keep_current=True):
         new_lo = float(new_lo)
@@ -540,13 +559,11 @@ def main():
             thr_auto = auto_pick_threshold(thr_grid, cov)
             auto_thr_state["val"] = float(thr_auto)
 
-            # update slider range if scale changed a lot
             if (abs(lo - s_thr.valmin) / (abs(s_thr.valmin) + 1e-9) > 0.2) or (
                 abs(hi - s_thr.valmax) / (abs(s_thr.valmax) + 1e-9) > 0.2
             ):
                 update_thr_slider_range(lo, hi, keep_current=True)
 
-            # update lines
             line_raw.set_ydata(y_raw)
             line_smooth.set_ydata(y_sm)
 
@@ -561,7 +578,6 @@ def main():
             line_det.set_ydata(y_f)
             line_thr_h.set_ydata(np.full_like(y_f, thr_used, dtype=float))
 
-            # bands
             for b in (band_raw, band_smooth, band_det):
                 try:
                     b.remove()
@@ -571,12 +587,10 @@ def main():
             band_smooth = draw_event_band(ax_smooth, x, mask, alpha=0.35)
             band_det = draw_event_band(ax_det, x, mask, alpha=0.28)
 
-            # no-event text
             no_text_raw = set_no_event_text(ax_raw, no_text_raw, mask)
             no_text_smooth = set_no_event_text(ax_smooth, no_text_smooth, mask)
             no_text_det = set_no_event_text(ax_det, no_text_det, mask)
 
-            # ignore shading
             for p in (ign_patch_raw, ign_patch_smooth, ign_patch_det):
                 if p is not None:
                     try:
@@ -587,7 +601,6 @@ def main():
             ign_patch_smooth = draw_ignore_region(ax_smooth, ignore_prefix, alpha=0.12)
             ign_patch_det = draw_ignore_region(ax_det, ignore_prefix, alpha=0.10)
 
-            # titles
             ax_raw.set_title(f"Raw | Row {ridx}/{n_rows-1} (T={T})")
             ax_smooth.set_title(f"Gaussian smoothed (used for detection) | sigma={sigma:.2f}")
             ax_det.set_title(
@@ -595,17 +608,14 @@ def main():
                 f"thr={thr_used:.4g} (auto={thr_auto:.4g}), min_len={min_len}, gap={gap_len}, ign={ignore_prefix}"
             )
 
-            # window
             xmin, xmax = s_rng.val
             ax_raw.set_xlim(xmin, xmax)
             ax_smooth.set_xlim(xmin, xmax)
             ax_det.set_xlim(xmin, xmax)
 
-            # grey spans
             clear_shades()
             add_shades(segments)
 
-            # ylims
             autoset_ylim_pair(ax_raw, ax_smooth, y_raw, y_sm)
             autoset_ylim_det(ax_det, y_f)
 
@@ -643,7 +653,74 @@ def main():
     def on_auto_threshold(_event):
         s_thr.set_val(float(auto_thr_state["val"]))
 
-    # callbacks
+    # >>> ADD: export callbacks
+    def on_export_current(_event):
+        params = _collect_params()
+        ridx = int(params["row"])
+
+        run_dir = make_run_dir(OUTPUT_ROOT, ALGO_NAME)
+        dataset_info = {
+            "xlsx_path": XLSX_PATH,
+            "sheet_name": SHEET_NAME,
+            "drop_non_numeric": DROP_NON_NUMERIC,
+            "n_rows": int(n_rows),
+            "T": int(T),
+        }
+        save_params_snapshot(
+            run_dir,
+            algo_name=ALGO_NAME,
+            params=params,
+            dataset_info=dataset_info,
+            extra_meta={"mode": "current", "row_idx": ridx, "row_id": ridx + 1},
+        )
+
+        y_raw = data[ridx]
+        y_sm = gaussian_smooth_nan(y_raw, params["sigma"])
+        _, mask, thr_used, lo, hi = detect_mask_on_ysm_fast(
+            y_sm,
+            ignore_prefix=params["ignore_prefix"],
+            thr=params["thr"],
+            min_len=params["min_len"],
+            gap_len=params["gap_len"],
+        )
+        export_row_xlsx(run_dir, row_idx=ridx, raw=y_raw, label=mask.astype(np.uint8), prefix="curve", one_based=True)
+        print_export_done(run_dir, n_files=1)
+
+    def on_export_all(_event):
+        params = _collect_params()
+        run_dir = make_run_dir(OUTPUT_ROOT, ALGO_NAME)
+
+        dataset_info = {
+            "xlsx_path": XLSX_PATH,
+            "sheet_name": SHEET_NAME,
+            "drop_non_numeric": DROP_NON_NUMERIC,
+            "n_rows": int(n_rows),
+            "T": int(T),
+        }
+        save_params_snapshot(
+            run_dir,
+            algo_name=ALGO_NAME,
+            params=params,
+            dataset_info=dataset_info,
+            extra_meta={"mode": "all", "selected_row_at_export": int(params["row"])},
+        )
+
+        n_files = 0
+        for ridx in range(n_rows):
+            y_raw = data[ridx]
+            y_sm = gaussian_smooth_nan(y_raw, params["sigma"])
+            _, mask, thr_used, lo, hi = detect_mask_on_ysm_fast(
+                y_sm,
+                ignore_prefix=params["ignore_prefix"],
+                thr=params["thr"],
+                min_len=params["min_len"],
+                gap_len=params["gap_len"],
+            )
+            export_row_xlsx(run_dir, row_idx=ridx, raw=y_raw, label=mask.astype(np.uint8), prefix="curve", one_based=True)
+            n_files += 1
+
+        print_export_done(run_dir, n_files=n_files)
+
     s_row.on_changed(update_plot)
     s_rng.on_changed(update_plot)
     s_sig.on_changed(update_plot)
@@ -654,6 +731,8 @@ def main():
 
     btn_reset.on_clicked(on_reset)
     btn_auto.on_clicked(on_auto_threshold)
+    btn_export_cur.on_clicked(on_export_current)
+    btn_export_all.on_clicked(on_export_all)
 
     plt.show()
 

@@ -4,6 +4,9 @@ import matplotlib.pyplot as plt
 from matplotlib.widgets import Slider, RangeSlider, Button
 from scipy.ndimage import uniform_filter1d
 
+# >>> ADD: export utils
+from export_utils import make_run_dir, export_row_xlsx, save_params_snapshot, print_export_done
+
 
 # =========================
 # Config: 修改这里
@@ -30,10 +33,11 @@ GAP_LEN_INIT = 8          # 补小空洞长度
 IGNORE_PREFIX_INIT = 100  # 忽略前缀（噪声区）
 # =========================
 
+# >>> ADD: export config
+OUTPUT_ROOT = "output"
+ALGO_NAME = "viewer_energy_envelope"
 
-# -------------------------
-# Utils
-# -------------------------
+
 def gaussian_kernel1d(sigma: float, radius=None) -> np.ndarray:
     if sigma is None or sigma <= 0:
         return np.array([1.0], dtype=float)
@@ -47,7 +51,6 @@ def gaussian_kernel1d(sigma: float, radius=None) -> np.ndarray:
 
 
 def gaussian_smooth_nan(y: np.ndarray, sigma: float) -> np.ndarray:
-    """Gaussian smoothing ignoring NaNs via weighted normalization."""
     y = np.asarray(y, dtype=float)
     if sigma is None or sigma <= 0:
         return y.copy()
@@ -76,7 +79,6 @@ def load_xlsx_as_row_timeseries(path: str, sheet_name=0, drop_non_numeric=True):
 
 
 def robust_mad_sigma(x: np.ndarray) -> float:
-    """Robust scale estimate via MAD -> sigma."""
     x = np.asarray(x, dtype=float)
     x = x[np.isfinite(x)]
     if x.size == 0:
@@ -87,7 +89,6 @@ def robust_mad_sigma(x: np.ndarray) -> float:
 
 
 def fill_small_gaps(mask: np.ndarray, gap_len: int) -> np.ndarray:
-    """Fill 0-gaps inside 1-runs if gap length <= gap_len."""
     if gap_len <= 0:
         return mask
     m = mask.astype(np.uint8, copy=True)
@@ -107,7 +108,6 @@ def fill_small_gaps(mask: np.ndarray, gap_len: int) -> np.ndarray:
 
 
 def remove_short_runs(mask: np.ndarray, min_len: int) -> np.ndarray:
-    """Remove 1-runs shorter than min_len."""
     if min_len <= 1:
         return mask
     m = mask.astype(np.uint8, copy=True)
@@ -127,7 +127,6 @@ def remove_short_runs(mask: np.ndarray, min_len: int) -> np.ndarray:
 
 
 def mask_to_segments(mask: np.ndarray) -> np.ndarray:
-    """Convert boolean mask to [start, end) segments."""
     m = np.asarray(mask, dtype=bool).ravel()
     if m.size == 0:
         return np.zeros((0, 2), dtype=int)
@@ -146,7 +145,6 @@ def event_ratio(mask: np.ndarray) -> float:
 
 
 def draw_event_band(ax, x, mask, *, alpha=0.35):
-    """Bottom-fixed band indicating event(mask==1)."""
     return ax.fill_between(
         x, 0.0, 1.0,
         where=mask,
@@ -158,7 +156,6 @@ def draw_event_band(ax, x, mask, *, alpha=0.35):
 
 
 def set_no_event_text(ax, old_text, mask):
-    """If no events, show label; else remove."""
     if old_text is not None:
         try:
             old_text.remove()
@@ -178,16 +175,11 @@ def set_no_event_text(ax, old_text, mask):
 
 
 def draw_ignore_region(ax, ignore_prefix: int, *, alpha=0.12):
-    """Shade ignored prefix region [0, ignore_prefix)."""
     if ignore_prefix <= 0:
         return None
     return ax.axvspan(0, ignore_prefix, alpha=alpha, linewidth=0)
 
 
-# -------------------------
-# Simple energy-envelope detector
-# (threshold uses only data AFTER ignore_prefix)
-# -------------------------
 def detect_by_energy_envelope(
     y_sm: np.ndarray,
     *,
@@ -198,16 +190,6 @@ def detect_by_energy_envelope(
     gap_len: int = 8,
     ignore_prefix: int = 100,
 ):
-    """
-    1) baseline removal on y_sm -> y_hp
-    2) envelope = sqrt( rolling_mean(y_hp^2, env_win) )
-    3) threshold computed ONLY on envelope[ignore_prefix:]
-         thr = median + thr_k * MADsigma
-    4) mask = envelope > thr ; mask[:ignore_prefix]=0
-    5) postprocess: fill gaps + remove short runs
-
-    Returns: mask, envelope, thr(scalar), y_hp, baseline
-    """
     y_sm = np.asarray(y_sm, dtype=float)
     T = y_sm.size
     idx = np.arange(T)
@@ -216,7 +198,6 @@ def detect_by_energy_envelope(
     if not np.any(valid):
         return np.zeros(T, bool), np.zeros(T, float), np.inf, np.zeros(T), np.zeros(T)
 
-    # Fill NaNs by linear interpolation
     if not np.all(valid):
         y_f = y_sm.copy()
         y_f[~valid] = np.interp(idx[~valid], idx[valid], y_sm[valid])
@@ -229,7 +210,6 @@ def detect_by_energy_envelope(
     min_len = int(max(1, min_len))
     gap_len = int(max(0, gap_len))
 
-    # Baseline removal
     if baseline_win <= 1:
         baseline = np.zeros_like(y_f)
         y_hp = y_f
@@ -237,12 +217,10 @@ def detect_by_energy_envelope(
         baseline = uniform_filter1d(y_f, size=baseline_win, mode="nearest")
         y_hp = y_f - baseline
 
-    # RMS envelope
     energy = y_hp * y_hp
     env_energy = uniform_filter1d(energy, size=env_win, mode="nearest")
     envelope = np.sqrt(np.maximum(env_energy, 0.0))
 
-    # ✅ Threshold uses only post-ignore region
     post = envelope[ignore_prefix:] if ignore_prefix < T else np.array([], dtype=float)
     post = post[np.isfinite(post)]
     if post.size == 0:
@@ -256,16 +234,12 @@ def detect_by_energy_envelope(
     if ignore_prefix > 0:
         mask[:ignore_prefix] = False
 
-    # Postprocess
     mask = fill_small_gaps(mask, gap_len=gap_len)
     mask = remove_short_runs(mask, min_len=min_len)
 
     return mask, envelope, thr, y_hp, baseline
 
 
-# -------------------------
-# Main viewer
-# -------------------------
 def main():
     data, _ = load_xlsx_as_row_timeseries(
         XLSX_PATH, sheet_name=SHEET_NAME, drop_non_numeric=DROP_NON_NUMERIC
@@ -277,13 +251,11 @@ def main():
     row_idx0 = int(np.clip(INIT_ROW, 0, n_rows - 1))
     x = np.arange(T)
 
-    # Initial window
     if INIT_WINDOW is None or INIT_WINDOW >= T:
         xmin0, xmax0 = 0, T - 1
     else:
         xmin0, xmax0 = 0, min(T - 1, INIT_WINDOW - 1)
 
-    # Initial params
     sigma0 = float(np.clip(SIGMA_INIT, SIGMA_MIN, SIGMA_MAX))
     baseline_win0 = int(np.clip(BASELINE_WIN_INIT, 1, T))
     env_win0 = int(np.clip(ENV_WIN_INIT, 1, T))
@@ -292,7 +264,6 @@ def main():
     gap_len0 = int(np.clip(GAP_LEN_INIT, 0, T))
     ignore_prefix0 = int(np.clip(IGNORE_PREFIX_INIT, 0, T - 1))
 
-    # Initial data
     y_raw0 = data[row_idx0]
     y_sm0 = gaussian_smooth_nan(y_raw0, sigma0)
 
@@ -307,26 +278,22 @@ def main():
     )
     seg0 = mask_to_segments(mask0)
 
-    # ===== Figure =====
     plt.rcParams["figure.figsize"] = (12, 11)
     fig, (ax_raw, ax_smooth, ax_evt) = plt.subplots(nrows=3, ncols=1, sharex=True)
     plt.subplots_adjust(bottom=0.44, hspace=0.18)
 
-    # Raw
     (line_raw,) = ax_raw.plot(x, y_raw0, lw=1.0)
     ax_raw.set_title(f"Raw | Row {row_idx0}/{n_rows-1} (T={T})")
     ax_raw.set_ylabel("value")
     ax_raw.set_xlim(xmin0, xmax0)
     ax_raw.grid(True, alpha=0.18)
 
-    # Smoothed
     (line_smooth,) = ax_smooth.plot(x, y_sm0, lw=1.0)
     ax_smooth.set_title(f"Gaussian smoothed (used for detection) | sigma={sigma0:.2f}")
     ax_smooth.set_ylabel("value")
     ax_smooth.set_xlim(xmin0, xmax0)
     ax_smooth.grid(True, alpha=0.18)
 
-    # Envelope + threshold
     (line_env,) = ax_evt.plot(x, env0, lw=1.0, label="energy envelope (RMS)")
     (line_thr,) = ax_evt.plot(x, np.full_like(env0, thr0, dtype=float), lw=1.0, label="threshold (post-ignore)")
     ax_evt.set_xlabel("distance index")
@@ -340,7 +307,6 @@ def main():
         f"bwin={baseline_win0}, env_win={env_win0}, thr_k={thr_k0:.1f}, min_len={min_len0}, gap={gap_len0}, ign={ignore_prefix0}"
     )
 
-    # Event bands
     band_raw = draw_event_band(ax_raw, x, mask0, alpha=0.35)
     band_smooth = draw_event_band(ax_smooth, x, mask0, alpha=0.35)
     band_evt = draw_event_band(ax_evt, x, mask0, alpha=0.28)
@@ -349,12 +315,10 @@ def main():
     no_text_smooth = set_no_event_text(ax_smooth, None, mask0)
     no_text_evt = set_no_event_text(ax_evt, None, mask0)
 
-    # Ignore shading
     ign_patch_raw = draw_ignore_region(ax_raw, ignore_prefix0, alpha=0.12)
     ign_patch_smooth = draw_ignore_region(ax_smooth, ignore_prefix0, alpha=0.12)
     ign_patch_evt = draw_ignore_region(ax_evt, ignore_prefix0, alpha=0.10)
 
-    # Optional event spans (更明显)
     shade_raw, shade_smooth, shade_evt = [], [], []
 
     def clear_shades():
@@ -375,7 +339,6 @@ def main():
 
     add_shades(seg0)
 
-    # Y limits
     def autoset_ylim_pair(ax1, ax2, y1, y2):
         v1 = y1[np.isfinite(y1)]
         v2 = y2[np.isfinite(y2)]
@@ -425,10 +388,47 @@ def main():
     ax_ign = plt.axes([0.12, 0.12, 0.76, 0.02])
     s_ign = Slider(ax=ax_ign, label="ignore_prefix (noise)", valmin=0, valmax=min(T - 1, 5000), valinit=ignore_prefix0, valstep=1)
 
-    ax_btn = plt.axes([0.90, 0.05, 0.08, 0.07])
-    btn = Button(ax_btn, "Reset")
+    # =========================
+    # Buttons (use your new layout)
+    # =========================
+    ax_btn_reset = plt.axes([0.92, 0.05, 0.05, 0.04])
+    btn_reset = Button(ax_btn_reset, "Reset")
+
+    ax_btn_export_cur = plt.axes([0.92, 0.14, 0.05, 0.04])
+    btn_export_cur = Button(ax_btn_export_cur, "Export\ncurrent")
+
+    ax_btn_export_all = plt.axes([0.92, 0.23, 0.05, 0.04])
+    btn_export_all = Button(ax_btn_export_all, "Export\nall")
 
     in_update = {"flag": False}
+
+    def _collect_params() -> dict:
+        xmin, xmax = s_rng.val
+        return {
+            "row": int(s_row.val),
+            "x_window": [int(xmin), int(xmax)],
+            "sigma": float(s_sig.val),
+            "baseline_win": int(s_bwin.val),
+            "env_win": int(s_ewin.val),
+            "thr_k": float(s_thr.val),
+            "min_len": int(s_minlen.val),
+            "gap_len": int(s_gap.val),
+            "ignore_prefix": int(s_ign.val),
+        }
+
+    def _detect_mask_for_row(ridx: int, params: dict) -> np.ndarray:
+        y_raw = data[ridx]
+        y_sm = gaussian_smooth_nan(y_raw, params["sigma"])
+        mask, env, thr, yhp, base = detect_by_energy_envelope(
+            y_sm,
+            baseline_win=params["baseline_win"],
+            env_win=params["env_win"],
+            thr_k=params["thr_k"],
+            min_len=params["min_len"],
+            gap_len=params["gap_len"],
+            ignore_prefix=params["ignore_prefix"],
+        )
+        return mask
 
     def update_plot(_=None):
         nonlocal band_raw, band_smooth, band_evt
@@ -463,13 +463,11 @@ def main():
             )
             segments = mask_to_segments(mask)
 
-            # Lines
             line_raw.set_ydata(y_raw)
             line_smooth.set_ydata(y_sm)
             line_env.set_ydata(env)
             line_thr.set_ydata(np.full_like(env, thr, dtype=float))
 
-            # Bands
             for b in (band_raw, band_smooth, band_evt):
                 try:
                     b.remove()
@@ -479,12 +477,10 @@ def main():
             band_smooth = draw_event_band(ax_smooth, x, mask, alpha=0.35)
             band_evt = draw_event_band(ax_evt, x, mask, alpha=0.28)
 
-            # No-event texts
             no_text_raw = set_no_event_text(ax_raw, no_text_raw, mask)
             no_text_smooth = set_no_event_text(ax_smooth, no_text_smooth, mask)
             no_text_evt = set_no_event_text(ax_evt, no_text_evt, mask)
 
-            # Ignore shading
             for p in (ign_patch_raw, ign_patch_smooth, ign_patch_evt):
                 if p is not None:
                     try:
@@ -495,7 +491,6 @@ def main():
             ign_patch_smooth = draw_ignore_region(ax_smooth, ignore_prefix, alpha=0.12)
             ign_patch_evt = draw_ignore_region(ax_evt, ignore_prefix, alpha=0.10)
 
-            # Titles
             ax_raw.set_title(f"Raw | Row {ridx}/{n_rows-1} (T={T})")
             ax_smooth.set_title(f"Gaussian smoothed (used for detection) | sigma={sigma:.2f}")
             ax_evt.set_title(
@@ -530,10 +525,60 @@ def main():
         s_gap.set_val(gap_len0)
         s_ign.set_val(ignore_prefix0)
 
-    # Callbacks
+    # >>> ADD: export callbacks
+    def on_export_current(_event):
+        params = _collect_params()
+        ridx = int(params["row"])
+
+        run_dir = make_run_dir(OUTPUT_ROOT, ALGO_NAME)
+        dataset_info = {
+            "xlsx_path": XLSX_PATH,
+            "sheet_name": SHEET_NAME,
+            "drop_non_numeric": DROP_NON_NUMERIC,
+            "n_rows": int(n_rows),
+            "T": int(T),
+        }
+        save_params_snapshot(
+            run_dir,
+            algo_name=ALGO_NAME,
+            params=params,
+            dataset_info=dataset_info,
+            extra_meta={"mode": "current", "row_idx": ridx, "row_id": ridx + 1},
+        )
+
+        mask = _detect_mask_for_row(ridx, params)
+        export_row_xlsx(run_dir, row_idx=ridx, raw=data[ridx], label=mask.astype(np.uint8), prefix="curve", one_based=True)
+        print_export_done(run_dir, n_files=1)
+
+    def on_export_all(_event):
+        params = _collect_params()
+        run_dir = make_run_dir(OUTPUT_ROOT, ALGO_NAME)
+
+        dataset_info = {
+            "xlsx_path": XLSX_PATH,
+            "sheet_name": SHEET_NAME,
+            "drop_non_numeric": DROP_NON_NUMERIC,
+            "n_rows": int(n_rows),
+            "T": int(T),
+        }
+        save_params_snapshot(
+            run_dir,
+            algo_name=ALGO_NAME,
+            params=params,
+            dataset_info=dataset_info,
+            extra_meta={"mode": "all", "selected_row_at_export": int(params["row"])},
+        )
+
+        n_files = 0
+        for ridx in range(n_rows):
+            mask = _detect_mask_for_row(ridx, params)
+            export_row_xlsx(run_dir, row_idx=ridx, raw=data[ridx], label=mask.astype(np.uint8), prefix="curve", one_based=True)
+            n_files += 1
+
+        print_export_done(run_dir, n_files=n_files)
+
     s_row.on_changed(update_plot)
     s_rng.on_changed(update_plot)
-
     s_sig.on_changed(update_plot)
     s_bwin.on_changed(update_plot)
     s_ewin.on_changed(update_plot)
@@ -542,7 +587,9 @@ def main():
     s_gap.on_changed(update_plot)
     s_ign.on_changed(update_plot)
 
-    btn.on_clicked(on_reset)
+    btn_reset.on_clicked(on_reset)
+    btn_export_cur.on_clicked(on_export_current)
+    btn_export_all.on_clicked(on_export_all)
 
     plt.show()
 
